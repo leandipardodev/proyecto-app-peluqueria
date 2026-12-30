@@ -1,4 +1,4 @@
-"use server";
+﻿"use server";
 
 
 import {
@@ -261,7 +261,7 @@ function safeJsonParse(s: string): Record<string, unknown> | null {
   try {
     let result: unknown = JSON.parse(s);
     let attempts = 0;
-    // Doble parseo: si el resultado sigue siendo string, está escapado dos veces
+    // Doble parseo: si el resultado sigue siendo string, estÃ¡ escapado dos veces
     while (typeof result === "string" && attempts < 3) {
       result = JSON.parse(result);
       attempts++;
@@ -382,6 +382,23 @@ function shouldBlockSlot(status: string | null | undefined, createdAt: string | 
   return Date.now() - createdAtMs <= PENDING_PAYMENT_HOLD_MINUTES * 60 * 1000;
 }
 
+async function cancelExpiredPendingPaymentAppointments(
+  admin: Awaited<ReturnType<typeof createAdminClient>>,
+  shopId: string
+) {
+  const cutoff = new Date(Date.now() - PENDING_PAYMENT_HOLD_MINUTES * 60 * 1000).toISOString();
+  try {
+    await admin
+      .from("appointments")
+      .update({ status: "cancelled", was_pending_payment: true })
+      .eq("shop_id", shopId)
+      .eq("status", "pending_payment")
+      .lt("created_at", cutoff);
+  } catch (e) {
+    console.error("[booking] cleanup expired pending_payment appointments failed:", e);
+  }
+}
+
 export async function fetchPublicAvailableSlots(
   shopId: string,
   serviceDuration: number,
@@ -398,6 +415,10 @@ export async function fetchPublicAvailableSlots(
     }
 
     const admin = await createAdminClient();
+
+    // Auto-cancel stale pending_payment appointments (expired hold) so they don't
+    // remain as "occupied" forever and cause confusion/double-booking attempts.
+    await cancelExpiredPendingPaymentAppointments(admin, shopId);
 
     const { data: shop } = await admin
       .from("shops")
@@ -594,16 +615,16 @@ export async function createPublicAppointment(data: {
     }
 
     if (data.customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.customerEmail)) {
-      return { success: false, error: "Email inválido" };
+      return { success: false, error: "Email invÃ¡lido" };
     }
     const cleanPhone = data.customerPhone.replace(/\D/g, "");
     if (cleanPhone.length < 7 || cleanPhone.length > 15) {
-      return { success: false, error: "Teléfono inválido" };
+      return { success: false, error: "TelÃ©fono invÃ¡lido" };
     }
 
     const customerName = data.customerName.trim();
     if (customerName.length < 2 || customerName.length > 100) {
-      return { success: false, error: "Nombre inválido" };
+      return { success: false, error: "Nombre invÃ¡lido" };
     }
 
     const bookingDate = getArgentinaDateKey(data.startTime);
@@ -773,7 +794,7 @@ export async function createPublicAppointment(data: {
         if (o.staff_id) staffOverrideMap.set(o.staff_id, o);
       }
 
-      // Sin preferencia → auto-assign first available staff
+      // Sin preferencia â†’ auto-assign first available staff
       const { data: allStaff } = await admin
         .from("shop_memberships")
         .select("user_id")
@@ -795,24 +816,25 @@ export async function createPublicAppointment(data: {
         servicesByStaff.get(row.staff_id)!.add(row.service_id);
       }
 
-      // Get appointments that conflict with this slot
+      // Get appointments that conflict with this slot (including null-staff blocks)
       const { data: conflictingAppts } = await admin
         .from("appointments")
         .select("staff_id, status, created_at")
         .eq("shop_id", data.shopId)
         .lt("start_time", data.endTime)
         .gt("end_time", data.startTime)
-        .not("status", "eq", "cancelled")
-        .not("staff_id", "eq", null);
+        .not("status", "eq", "cancelled");
 
       const busyStaffIds = new Set<string>();
+      let nullStaffBlocks = 0;
       for (const apt of conflictingAppts || []) {
         if (shouldBlockSlot(apt.status, apt.created_at)) {
-          busyStaffIds.add(apt.staff_id as string);
+          if (apt.staff_id) busyStaffIds.add(apt.staff_id as string);
+          else nullStaffBlocks += 1;
         }
       }
 
-      // Get pending bookings that conflict
+      // Get pending bookings that conflict (including null-staff blocks)
       const { data: pendingConflicts } = await admin
         .from("pending_bookings")
         .select("staff_id")
@@ -820,11 +842,11 @@ export async function createPublicAppointment(data: {
         .eq("status", "pending")
         .gt("expires_at", new Date().toISOString())
         .lt("start_time", data.endTime)
-        .gt("end_time", data.startTime)
-        .not("staff_id", "eq", null);
+        .gt("end_time", data.startTime);
 
       for (const pb of pendingConflicts || []) {
         if (pb.staff_id) busyStaffIds.add(pb.staff_id);
+        else nullStaffBlocks += 1;
       }
 
       // Get staff schedules for this day
@@ -842,6 +864,7 @@ export async function createPublicAppointment(data: {
       // Con todos los dias a la vista se puede saltear al que no trabaja hoy.
       const staffConHorario = new Set((daySchedules || []).map((s) => s.staff_id));
 
+      const eligibleStaffIds: string[] = [];
       for (const sid of staffIds) {
         // Skip if busy
         if (busyStaffIds.has(sid)) continue;
@@ -878,35 +901,42 @@ export async function createPublicAppointment(data: {
           const breakEnd = beh * 60 + bem;
           if (startMinutes < breakEnd && endMinutes > breakStart) continue;
         }
-        // else: no schedule → falls within shop hours (already validated above)
+        // else: no schedule -> falls within shop hours (already validated above)
 
-        resolvedStaffId = sid;
-        break;
+        eligibleStaffIds.push(sid);
       }
+
+      // Null-staff appointments/pending bookings consume generic capacity.
+      if (eligibleStaffIds.length <= nullStaffBlocks) {
+        return { success: false, error: "No hay profesionales disponibles para este turno" };
+      }
+
+      resolvedStaffId = eligibleStaffIds[nullStaffBlocks] || eligibleStaffIds[0] || null;
 
       if (!resolvedStaffId) {
         return { success: false, error: "No hay profesionales disponibles para este turno" };
       }
     }
 
-    // Clean up expired pending bookings
+    // Clean up expired pending bookings / stale pending_payment appointments
     try { await admin.from("pending_bookings").delete().lt("expires_at", new Date().toISOString()); } catch (cleanErr) { console.error("[cleanup] expired pending_bookings delete failed:", cleanErr); }
+    await cancelExpiredPendingPaymentAppointments(admin, data.shopId);
 
-    // Conflict check for resolved staff
+    // Conflict check for resolved staff (also consider null-staff blocks)
     const [{ data: finalConflicts, error: checkError }, { data: finalPendingConflicts }] = await Promise.all([
       admin
         .from("appointments")
-        .select("id, status, created_at")
+        .select("id, staff_id, status, created_at")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .lt("start_time", data.endTime)
         .gt("end_time", data.startTime)
         .not("status", "eq", "cancelled"),
       admin
         .from("pending_bookings")
-        .select("id")
+        .select("id, staff_id")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .eq("status", "pending")
         .gt("expires_at", new Date().toISOString())
         .lt("start_time", data.endTime)
@@ -915,11 +945,15 @@ export async function createPublicAppointment(data: {
 
     if (checkError) return { success: false, error: checkError.message };
 
-    const hasBlockingConflict = (finalConflicts || []).some((apt) =>
+    const blockingApts = (finalConflicts || []).filter((apt) =>
       shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined)
     );
+    const hasOwnStaffConflict = blockingApts.some((apt) => apt.staff_id === resolvedStaffId);
+    const nullStaffConflictCount = blockingApts.filter((apt) => !apt.staff_id).length
+      + (finalPendingConflicts || []).filter((pb: any) => !pb.staff_id).length;
+    const ownPendingConflict = (finalPendingConflicts || []).some((pb: any) => pb.staff_id === resolvedStaffId);
 
-    if (hasBlockingConflict || (finalPendingConflicts && finalPendingConflicts.length > 0)) {
+    if (hasOwnStaffConflict || ownPendingConflict || nullStaffConflictCount > 0) {
       return { success: false, error: "slot_taken" };
     }
 
@@ -948,28 +982,32 @@ export async function createPublicAppointment(data: {
     const [{ data: lastMinuteConflict }, { data: lastMinutePending }] = await Promise.all([
       admin
         .from("appointments")
-        .select("id, status, created_at")
+        .select("id, staff_id, status, created_at")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .lt("start_time", data.endTime)
         .gt("end_time", data.startTime)
         .not("status", "eq", "cancelled"),
       admin
         .from("pending_bookings")
-        .select("id")
+        .select("id, staff_id")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .eq("status", "pending")
         .gt("expires_at", new Date().toISOString())
         .lt("start_time", data.endTime)
         .gt("end_time", data.startTime),
     ]);
 
-    const hasLastMinuteConflict = (lastMinuteConflict || []).some((apt) =>
+    const lastBlockingApts = (lastMinuteConflict || []).filter((apt) =>
       shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined)
     );
+    const hasLastOwnConflict = lastBlockingApts.some((apt) => apt.staff_id === resolvedStaffId);
+    const lastNullConflictCount = lastBlockingApts.filter((apt) => !apt.staff_id).length
+      + (lastMinutePending || []).filter((pb: any) => !pb.staff_id).length;
+    const lastOwnPending = (lastMinutePending || []).some((pb: any) => pb.staff_id === resolvedStaffId);
 
-    if (hasLastMinuteConflict || (lastMinutePending && lastMinutePending.length > 0)) {
+    if (hasLastOwnConflict || lastOwnPending || lastNullConflictCount > 0) {
       return { success: false, error: "slot_taken" };
     }
 
@@ -1089,16 +1127,16 @@ export async function createPublicComboAppointment(data: {
     }
 
     if (data.customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.customerEmail)) {
-      return { success: false, error: "Email inválido" };
+      return { success: false, error: "Email invÃ¡lido" };
     }
     const cleanPhone = data.customerPhone.replace(/\D/g, "");
     if (cleanPhone.length < 7 || cleanPhone.length > 15) {
-      return { success: false, error: "Teléfono inválido" };
+      return { success: false, error: "TelÃ©fono invÃ¡lido" };
     }
 
     const customerName = data.customerName.trim();
     if (customerName.length < 2 || customerName.length > 100) {
-      return { success: false, error: "Nombre inválido" };
+      return { success: false, error: "Nombre invÃ¡lido" };
     }
 
     const combo = await resolveComboFromDb(
@@ -1112,7 +1150,7 @@ export async function createPublicComboAppointment(data: {
     }
 
     // A partir de aca el precio y las duraciones son los de la base. Todo lo
-    // que sigue (prorrateo, service_price, monto de la seña) sale de `combo`.
+    // que sigue (prorrateo, service_price, monto de la seÃ±a) sale de `combo`.
     const comboPrice = combo.price;
     const comboName = combo.name;
     const comboServices = combo.services;
@@ -1281,7 +1319,7 @@ export async function createPublicComboAppointment(data: {
         }
       }
     } else {
-      // Sin preferencia → auto-assign first available staff
+      // Sin preferencia â†’ auto-assign first available staff
       const { data: allStaff } = await admin
         .from("shop_memberships")
         .select("user_id")
@@ -1308,13 +1346,14 @@ export async function createPublicComboAppointment(data: {
         .eq("shop_id", data.shopId)
         .lt("start_time", endDate.toISOString())
         .gt("end_time", data.startTime)
-        .not("status", "eq", "cancelled")
-        .not("staff_id", "eq", null);
+        .not("status", "eq", "cancelled");
 
       const busyStaffIds = new Set<string>();
+      let nullStaffBlocks = 0;
       for (const apt of conflictingAppts || []) {
         if (shouldBlockSlot(apt.status, apt.created_at)) {
-          busyStaffIds.add(apt.staff_id as string);
+          if (apt.staff_id) busyStaffIds.add(apt.staff_id as string);
+          else nullStaffBlocks += 1;
         }
       }
 
@@ -1325,11 +1364,11 @@ export async function createPublicComboAppointment(data: {
         .eq("status", "pending")
         .gt("expires_at", new Date().toISOString())
         .lt("start_time", endDate.toISOString())
-        .gt("end_time", data.startTime)
-        .not("staff_id", "eq", null);
+        .gt("end_time", data.startTime);
 
       for (const pb of pendingConflicts || []) {
         if (pb.staff_id) busyStaffIds.add(pb.staff_id);
+        else nullStaffBlocks += 1;
       }
 
       const { data: daySchedules } = await admin
@@ -1353,6 +1392,7 @@ export async function createPublicComboAppointment(data: {
         if (o.staff_id) staffOverrideMap.set(o.staff_id, o);
       }
 
+      const eligibleStaffIds: string[] = [];
       for (const sid of staffIds) {
         if (busyStaffIds.has(sid)) continue;
 
@@ -1390,9 +1430,15 @@ export async function createPublicComboAppointment(data: {
           if (startMinutes < breakEnd && endMinutes > breakStart) continue;
         }
 
-        resolvedStaffId = sid;
-        break;
+        eligibleStaffIds.push(sid);
       }
+
+      // Null-staff appointments/pending bookings consume generic capacity.
+      if (eligibleStaffIds.length <= nullStaffBlocks) {
+        return { success: false, error: "No hay profesionales disponibles para este turno" };
+      }
+
+      resolvedStaffId = eligibleStaffIds[nullStaffBlocks] || eligibleStaffIds[0] || null;
 
       if (!resolvedStaffId) {
         return { success: false, error: "No hay profesionales disponibles para este turno" };
@@ -1415,21 +1461,21 @@ export async function createPublicComboAppointment(data: {
     // Clean up expired pending bookings
     admin.from("pending_bookings").delete().lt("expires_at", new Date().toISOString()).then(() => {}, () => {});
 
-    // Check conflicts for the full time block
+    // Check conflicts for the full time block (including null-staff blocks)
     const [{ data: finalConflicts, error: checkError }, { data: finalPendingConflicts }] = await Promise.all([
       admin
         .from("appointments")
-        .select("id, status, created_at")
+        .select("id, staff_id, status, created_at")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .lt("start_time", endDate.toISOString())
         .gt("end_time", data.startTime)
         .not("status", "eq", "cancelled"),
       admin
         .from("pending_bookings")
-        .select("id")
+        .select("id, staff_id")
         .eq("shop_id", data.shopId)
-        .eq("staff_id", resolvedStaffId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .eq("status", "pending")
         .gt("expires_at", new Date().toISOString())
         .lt("start_time", endDate.toISOString())
@@ -1438,11 +1484,15 @@ export async function createPublicComboAppointment(data: {
 
     if (checkError) return { success: false, error: checkError.message };
 
-    const hasBlockingConflict = (finalConflicts || []).some((apt) =>
+    const blockingApts = (finalConflicts || []).filter((apt) =>
       shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined)
     );
+    const hasOwnStaffConflict = blockingApts.some((apt: any) => apt.staff_id === resolvedStaffId);
+    const nullStaffConflictCount = blockingApts.filter((apt: any) => !apt.staff_id).length
+      + (finalPendingConflicts || []).filter((pb: any) => !pb.staff_id).length;
+    const ownPendingConflict = (finalPendingConflicts || []).some((pb: any) => pb.staff_id === resolvedStaffId);
 
-    if (hasBlockingConflict || (finalPendingConflicts && finalPendingConflicts.length > 0)) {
+    if (hasOwnStaffConflict || ownPendingConflict || nullStaffConflictCount > 0) {
       return { success: false, error: "slot_taken" };
     }
 
@@ -1770,8 +1820,8 @@ export async function createPaymentPreference(
         items: [
           {
             id: appointment.id,
-            title: depositEnabled ? `Seña - ${serviceName}` : serviceName,
-            description: `${depositEnabled ? "Seña" : "Turno"} - ${serviceName}`,
+            title: depositEnabled ? `SeÃ±a - ${serviceName}` : serviceName,
+            description: `${depositEnabled ? "SeÃ±a" : "Turno"} - ${serviceName}`,
             quantity: 1,
             unit_price: chargeAmount,
             currency_id: "ARS",
@@ -2025,7 +2075,7 @@ export async function createCombinedCheckout(
     // convenir"; si ese fuera el principal, quedaria confirmado sin pago.
     const mainAppointmentId = paidAppointmentIds[0];
 
-    // 3. Bank transfer — return the details so the client can show them
+    // 3. Bank transfer â€” return the details so the client can show them
     if (input.paymentMethod === "bank_transfer") {
       const { data: shop } = await admin
         .from("shops")
@@ -2052,7 +2102,7 @@ export async function createCombinedCheckout(
       };
     }
 
-    // 4. Mercado Pago — one combined preference
+    // 4. Mercado Pago â€” one combined preference
     const { data: shop } = await admin
       .from("shops")
       .select("booking_deposit_enabled, booking_deposit_amount, mp_access_token")
@@ -2106,8 +2156,8 @@ export async function createCombinedCheckout(
           items: [
             {
               id: mainAppointmentId,
-              title: isDeposit ? `Seña - ${serviceTitle}` : serviceTitle,
-              description: `${isDeposit ? "Seña" : "Turno"} - ${serviceTitle}`,
+              title: isDeposit ? `SeÃ±a - ${serviceTitle}` : serviceTitle,
+              description: `${isDeposit ? "SeÃ±a" : "Turno"} - ${serviceTitle}`,
               quantity: 1,
               unit_price: depositCharge,
               currency_id: "ARS",
@@ -2197,7 +2247,7 @@ export async function createCombinedCheckout(
   }
 }
 
-// â”€â”€â”€ MP booking intents (phase 2): no appointments before payment approval â”€â”€â”€
+// Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬ MP booking intents (phase 2): no appointments before payment approval Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
 
 type MpIntentServiceItem = { id: string; name: string; duration_minutes: number; price: number; startTime?: string; endTime?: string };
 
@@ -2317,8 +2367,8 @@ async function createMpPreferenceForIntent(params: {
       items: params.items ?? [
         {
           id: params.intentId,
-          title: params.isDeposit ? `SeÃ±a - ${params.title}` : params.title,
-          description: `${params.isDeposit ? "SeÃ±a" : "Turno"} - ${params.title}`,
+          title: params.isDeposit ? `SeÃƒÂ±a - ${params.title}` : params.title,
+          description: `${params.isDeposit ? "SeÃƒÂ±a" : "Turno"} - ${params.title}`,
           quantity: 1,
           unit_price: params.unitPrice,
           currency_id: "ARS",
@@ -2368,15 +2418,15 @@ export async function createMpServiceBookingIntent(
     if (Number.isNaN(startDate.getTime())) return { success: false, error: "Horario invalido" };
 
     if (input.customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.customerEmail)) {
-      return { success: false, error: "Email invÃ¡lido" };
+      return { success: false, error: "Email invÃƒÂ¡lido" };
     }
     const cleanPhone = input.customerPhone.replace(/\D/g, "");
-    if (cleanPhone.length < 7 || cleanPhone.length > 15) return { success: false, error: "TelÃ©fono invÃ¡lido" };
+    if (cleanPhone.length < 7 || cleanPhone.length > 15) return { success: false, error: "TelÃƒÂ©fono invÃƒÂ¡lido" };
     const customerName = input.customerName.trim();
-    if (customerName.length < 2 || customerName.length > 100) return { success: false, error: "Nombre invÃ¡lido" };
+    if (customerName.length < 2 || customerName.length > 100) return { success: false, error: "Nombre invÃƒÂ¡lido" };
 
     const totalDuration = input.services.reduce((sum, s) => sum + (s.duration_minutes || 0), 0);
-    if (totalDuration <= 0) return { success: false, error: "DuraciÃ³n invÃ¡lida" };
+    if (totalDuration <= 0) return { success: false, error: "DuraciÃƒÂ³n invÃƒÂ¡lida" };
     let overallEnd = new Date(startDate.getTime() + totalDuration * 60000).toISOString();
     if (input.endTime) {
       const parsedEnd = new Date(input.endTime);
@@ -2404,7 +2454,7 @@ export async function createMpServiceBookingIntent(
     for (const sid of serviceIds) {
       const s = byId.get(sid);
       if (!s || s.shop_id !== input.shopId) return { success: false, error: "Servicio no disponible" };
-      if (!s.duration_minutes || s.duration_minutes <= 0) return { success: false, error: "DuraciÃ³n invÃ¡lida" };
+      if (!s.duration_minutes || s.duration_minutes <= 0) return { success: false, error: "DuraciÃƒÂ³n invÃƒÂ¡lida" };
     }
 
     const items = input.services.map((s) => {
@@ -2608,15 +2658,20 @@ export async function createMpServiceBookingIntent(
       }
     }
 
-    // Conflict checks (appointments + pending_bookings)
+    // Conflict checks (appointments + pending_bookings, including null-staff blocks)
     const [{ data: conflicts }, { data: pendingConflicts }] = await Promise.all([
-      admin.from("appointments").select("id, status, created_at").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId)
+      admin.from("appointments").select("id, staff_id, status, created_at").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
         .lt("start_time", overallEnd).gt("end_time", input.startTime).not("status", "eq", "cancelled"),
-      admin.from("pending_bookings").select("id").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId).eq("status", "pending")
+      admin.from("pending_bookings").select("id, staff_id").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`).eq("status", "pending")
         .gt("expires_at", new Date().toISOString()).lt("start_time", overallEnd).gt("end_time", input.startTime),
     ]);
-    const hasBlockingConflict = (conflicts || []).some((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
-    if (hasBlockingConflict || (pendingConflicts && pendingConflicts.length > 0)) return { success: false, error: "slot_taken" };
+    const blockingApts = (conflicts || []).filter((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
+    const hasOwnStaffConflict = blockingApts.some((apt: any) => apt.staff_id === resolvedStaffId);
+    const hasNullStaffConflict = blockingApts.some((apt: any) => !apt.staff_id) || (pendingConflicts || []).some((pb: any) => !pb.staff_id);
+    const hasOwnPendingConflict = (pendingConflicts || []).some((pb: any) => pb.staff_id === resolvedStaffId);
+    if (hasOwnStaffConflict || hasOwnPendingConflict || hasNullStaffConflict) return { success: false, error: "slot_taken" };
 
     // Pricing (from DB)
     const serviceAmount = items.reduce((sum, it) => sum + it.price, 0);
@@ -2896,13 +2951,20 @@ export async function createMpComboBookingIntent(
       }
     }
 
-    // Final conflict checks
+    // Final conflict checks (including null-staff blocks)
     const [{ data: conflicts }, { data: pendingConflicts }] = await Promise.all([
-      admin.from("appointments").select("id, status, created_at").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId).lt("start_time", overallEnd).gt("end_time", input.startTime).not("status", "eq", "cancelled"),
-      admin.from("pending_bookings").select("id").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId).eq("status", "pending").gt("expires_at", new Date().toISOString()).lt("start_time", overallEnd).gt("end_time", input.startTime),
+      admin.from("appointments").select("id, staff_id, status, created_at").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
+        .lt("start_time", overallEnd).gt("end_time", input.startTime).not("status", "eq", "cancelled"),
+      admin.from("pending_bookings").select("id, staff_id").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`).eq("status", "pending")
+        .gt("expires_at", new Date().toISOString()).lt("start_time", overallEnd).gt("end_time", input.startTime),
     ]);
-    const hasBlockingConflict = (conflicts || []).some((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
-    if (hasBlockingConflict || (pendingConflicts && pendingConflicts.length > 0)) return { success: false, error: "slot_taken" };
+    const blockingApts = (conflicts || []).filter((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
+    const hasOwnStaffConflict = blockingApts.some((apt: any) => apt.staff_id === resolvedStaffId);
+    const hasNullStaffConflict = blockingApts.some((apt: any) => !apt.staff_id) || (pendingConflicts || []).some((pb: any) => !pb.staff_id);
+    const hasOwnPendingConflict = (pendingConflicts || []).some((pb: any) => pb.staff_id === resolvedStaffId);
+    if (hasOwnStaffConflict || hasOwnPendingConflict || hasNullStaffConflict) return { success: false, error: "slot_taken" };
 
     // Pricing (combo price from DB)
     const serviceAmount = Math.max(0, Number(combo.price) || 0);
@@ -3197,13 +3259,20 @@ export async function createMpCombinedBookingIntent(
       if (!resolvedStaffId) return { success: false, error: "No hay profesionales disponibles para este turno" };
     }
 
-    // Conflict checks
+    // Conflict checks (including null-staff blocks)
     const [{ data: conflicts }, { data: pendingConflicts }] = await Promise.all([
-      admin.from("appointments").select("id, status, created_at").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId).lt("start_time", overallEnd).gt("end_time", bookingStart).not("status", "eq", "cancelled"),
-      admin.from("pending_bookings").select("id").eq("shop_id", input.shopId).eq("staff_id", resolvedStaffId).eq("status", "pending").gt("expires_at", new Date().toISOString()).lt("start_time", overallEnd).gt("end_time", bookingStart),
+      admin.from("appointments").select("id, staff_id, status, created_at").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`)
+        .lt("start_time", overallEnd).gt("end_time", bookingStart).not("status", "eq", "cancelled"),
+      admin.from("pending_bookings").select("id, staff_id").eq("shop_id", input.shopId)
+        .or(`staff_id.eq.${resolvedStaffId},staff_id.is.null`).eq("status", "pending")
+        .gt("expires_at", new Date().toISOString()).lt("start_time", overallEnd).gt("end_time", bookingStart),
     ]);
-    const hasBlockingConflict = (conflicts || []).some((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
-    if (hasBlockingConflict || (pendingConflicts && pendingConflicts.length > 0)) return { success: false, error: "slot_taken" };
+    const blockingApts = (conflicts || []).filter((apt) => shouldBlockSlot(apt.status as string | null | undefined, apt.created_at as string | null | undefined));
+    const hasOwnStaffConflict = blockingApts.some((apt: any) => apt.staff_id === resolvedStaffId);
+    const hasNullStaffConflict = blockingApts.some((apt: any) => !apt.staff_id) || (pendingConflicts || []).some((pb: any) => !pb.staff_id);
+    const hasOwnPendingConflict = (pendingConflicts || []).some((pb: any) => pb.staff_id === resolvedStaffId);
+    if (hasOwnStaffConflict || hasOwnPendingConflict || hasNullStaffConflict) return { success: false, error: "slot_taken" };
 
     const depositCharge = depositEnabled
       ? Math.max(1, Math.min(serviceAmount, configuredDeposit > 0 ? configuredDeposit : serviceAmount))
@@ -3247,8 +3316,8 @@ export async function createMpCombinedBookingIntent(
     const prefItems = [
       {
         id: intent.id,
-        title: isDeposit ? `Se�a - ${serviceTitle}` : serviceTitle,
-        description: `${isDeposit ? "Se�a" : "Turno"} - ${serviceTitle}`,
+        title: isDeposit ? `Seï¿½a - ${serviceTitle}` : serviceTitle,
+        description: `${isDeposit ? "Seï¿½a" : "Turno"} - ${serviceTitle}`,
         quantity: 1,
         unit_price: depositCharge,
         currency_id: "ARS" as const,
